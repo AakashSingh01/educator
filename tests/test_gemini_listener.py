@@ -48,6 +48,18 @@ class GeminiListenerTests(unittest.TestCase):
             listener.last_response_metadata["usage"]["total_thought_tokens"], 5
         )
 
+    def test_json_mode_controls_response_format(self):
+        client = _Client()
+        listener = GeminiListener(api_key="test", client=client)
+
+        listener.chat("Return JSON")
+        self.assertEqual(
+            client.interactions.request["response_format"]["mime_type"],
+            "application/json",
+        )
+        listener.chat("Return Markdown", json_mode=False)
+        self.assertNotIn("response_format", client.interactions.request)
+
     def test_joins_model_output_steps_separated_by_thoughts(self):
         result = {
             "output_text": '["second"]}',

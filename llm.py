@@ -34,6 +34,7 @@ class LLMClient(Protocol):
         history=None,
         max_output_tokens=None,
         use_grounding=None,
+        json_mode=True,
     ):
         """Return a text response for the supplied conversation."""
 
@@ -57,6 +58,7 @@ class OllamaListener:
         history=None,
         max_output_tokens=None,
         use_grounding=None,
+        json_mode=True,
     ):
         messages = []
         if system_prompt:
@@ -74,8 +76,9 @@ class OllamaListener:
             "model": self.model,
             "messages": messages,
             "stream": False,
-            "format": "json",
         }
+        if json_mode:
+            payload_data["format"] = "json"
         if isinstance(max_output_tokens, int) and not isinstance(max_output_tokens, bool):
             payload_data["options"] = {"num_predict": max(1, max_output_tokens)}
         payload = json.dumps(payload_data).encode("utf-8")
@@ -96,6 +99,47 @@ class OllamaListener:
         if not isinstance(content, str) or not content.strip():
             raise OllamaError("Ollama returned an empty response.")
         return content.strip()
+
+
+    def stream_chat(self, prompt, system_prompt=None, history=None, max_output_tokens=None):
+        """Yield plain-text chunks as Ollama generates them."""
+
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        for message in history or []:
+            if (
+                isinstance(message, dict)
+                and message.get("role") in {"user", "assistant"}
+                and isinstance(message.get("content"), str)
+                and message["content"].strip()
+            ):
+                messages.append({"role": message["role"], "content": message["content"].strip()})
+        messages.append({"role": "user", "content": prompt})
+        payload_data = {"model": self.model, "messages": messages, "stream": True}
+        if isinstance(max_output_tokens, int) and not isinstance(max_output_tokens, bool):
+            payload_data["options"] = {"num_predict": max(1, max_output_tokens)}
+        request = Request(
+            f"{self.host}/api/chat",
+            data=json.dumps(payload_data).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=self.timeout) as response:
+                for line in response:
+                    if not line.strip():
+                        continue
+                    data = json.loads(line.decode("utf-8"))
+                    if data.get("error"):
+                        raise OllamaError(f"Ollama returned an error: {data['error']}")
+                    chunk = data.get("message", {}).get("content")
+                    if chunk:
+                        yield chunk
+                    if data.get("done"):
+                        break
+        except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as error:
+            raise OllamaError(f"Could not reach Ollama at {self.host}: {error}") from error
 
 
 class GeminiError(LLMError):
@@ -252,6 +296,7 @@ class GeminiListener:
         history=None,
         max_output_tokens=None,
         use_grounding=None,
+        json_mode=True,
     ):
         search_enabled = self.enable_google_search and use_grounding is not False
         tools = [{"type": "google_search"}] if search_enabled else None
@@ -267,13 +312,11 @@ class GeminiListener:
         if tools:
             conversation_input += (
                 "\n\nTool-use limit: Use Google Search only when necessary and make "
-                "at most one search call. Then return the requested JSON response."
+                "at most one search call. Then return the requested response."
             )
         request = {
             "model": self.model,
             "input": conversation_input,
-            # The application expects a JSON response from every provider.
-            "response_format": {"type": "text", "mime_type": "application/json"},
             "generation_config": {
                 "max_output_tokens": output_token_limit,
                 "thinking_level": getattr(
@@ -281,6 +324,9 @@ class GeminiListener:
                 ),
             },
         }
+        if json_mode:
+            # Structured tasks expect a JSON response from every provider.
+            request["response_format"] = {"type": "text", "mime_type": "application/json"}
         if tools:
             request["tools"] = tools
 
@@ -305,6 +351,47 @@ class GeminiListener:
                 ) from retry_error
         self.last_response_metadata = self._response_metadata(result)
         return self._response_text(result)
+
+
+    def stream_chat(self, prompt, system_prompt=None, history=None, max_output_tokens=None):
+        """Yield plain-text chunks as Gemini generates them (no tools, no JSON mode)."""
+
+        try:
+            requested_output_tokens = int(max_output_tokens)
+        except (TypeError, ValueError):
+            requested_output_tokens = self.max_output_tokens
+        request = {
+            "model": self.model,
+            "input": self._conversation_input(prompt, system_prompt, history),
+            "generation_config": {
+                "max_output_tokens": max(256, min(requested_output_tokens, self.max_output_tokens)),
+                "thinking_level": getattr(self, "thinking_level", GEMINI_THINKING_LEVEL),
+            },
+            "stream": True,
+        }
+        self.last_response_metadata = None
+        try:
+            events = self._get_client().interactions.create(**request)
+            for event in events:
+                event_type = self._field(event, "event_type")
+                if event_type == "step.delta":
+                    delta = self._field(event, "delta")
+                    if self._field(delta, "type") == "text":
+                        text = self._field(delta, "text")
+                        if isinstance(text, str) and text:
+                            yield text
+                elif event_type == "interaction.completed":
+                    self.last_response_metadata = self._response_metadata(
+                        self._field(event, "interaction")
+                    )
+                elif event_type == "error":
+                    error = self._field(event, "error")
+                    message = self._field(error, "message") or str(error)
+                    raise GeminiError(f"Gemini could not complete the request: {message}")
+        except GeminiError:
+            raise
+        except Exception as error:
+            raise GeminiError(f"Gemini could not complete the request: {error}") from error
 
 
 def create_llm_client(provider=None):

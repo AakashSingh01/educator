@@ -72,6 +72,7 @@ class LoggedLLMClient:
         history=None,
         max_output_tokens=None,
         use_grounding=None,
+        json_mode=True,
     ):
         from time import perf_counter
         from uuid import uuid4
@@ -90,6 +91,7 @@ class LoggedLLMClient:
             "history": history or [],
             "max_output_tokens": max_output_tokens,
             "use_grounding": use_grounding,
+            "json_mode": json_mode,
         }
         write_llm_log(request)
         try:
@@ -99,6 +101,7 @@ class LoggedLLMClient:
                 history=history,
                 max_output_tokens=max_output_tokens,
                 use_grounding=use_grounding,
+                json_mode=json_mode,
             )
         except Exception as error:
             write_llm_log({
@@ -123,3 +126,68 @@ class LoggedLLMClient:
             ),
         })
         return response
+
+    def stream_chat(self, prompt, system_prompt=None, history=None, max_output_tokens=None):
+        """Yield text chunks and log the complete response once streaming ends."""
+
+        from time import perf_counter
+        from uuid import uuid4
+
+        request_id = uuid4().hex
+        provider = type(self.client).__name__
+        model = getattr(self.client, "model", None)
+        started_at = perf_counter()
+        write_llm_log({
+            "request_id": request_id,
+            "event": "llm_request",
+            "provider": provider,
+            "model": model,
+            "system_prompt": system_prompt,
+            "prompt": prompt,
+            "history": history or [],
+            "max_output_tokens": max_output_tokens,
+            "stream": True,
+        })
+        chunks = []
+        try:
+            streamer = getattr(self.client, "stream_chat", None)
+            if streamer is None:
+                source = [self.client.chat(
+                    prompt,
+                    system_prompt=system_prompt,
+                    history=history,
+                    max_output_tokens=max_output_tokens,
+                    use_grounding=False,
+                    json_mode=False,
+                )]
+            else:
+                source = streamer(
+                    prompt,
+                    system_prompt=system_prompt,
+                    history=history,
+                    max_output_tokens=max_output_tokens,
+                )
+            for chunk in source:
+                chunks.append(chunk)
+                yield chunk
+        except Exception as error:
+            write_llm_log({
+                "request_id": request_id,
+                "event": "llm_error",
+                "provider": provider,
+                "model": model,
+                "elapsed_seconds": perf_counter() - started_at,
+                "error_type": type(error).__name__,
+                "error": str(error),
+                "partial_response": "".join(chunks),
+            })
+            raise
+        write_llm_log({
+            "request_id": request_id,
+            "event": "llm_response",
+            "provider": provider,
+            "model": model,
+            "elapsed_seconds": perf_counter() - started_at,
+            "response": "".join(chunks),
+            "response_metadata": getattr(self.client, "last_response_metadata", None),
+        })

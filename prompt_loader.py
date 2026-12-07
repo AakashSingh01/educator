@@ -1,12 +1,20 @@
 """Load parameterized model prompts from the prompts directory."""
 
 import json
+import re
 from functools import lru_cache
 from pathlib import Path
-from string import Template
 
 
 PROMPTS_PATH = Path(__file__).resolve().parent / "prompts"
+
+# Matches only $name or ${name} placeholders. Unlike string.Template, a bare
+# "$$" never matches here, so literal LaTeX delimiters such as $$...$$ and
+# $$$$...$$$$ in prompt text pass through untouched instead of being
+# collapsed by Template's "$$" -> "$" escape rule.
+_PLACEHOLDER = re.compile(
+    r"\$(?:\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)\}|(?P<named>[A-Za-z_][A-Za-z0-9_]*))"
+)
 
 
 @lru_cache(maxsize=None)
@@ -27,12 +35,22 @@ def _load_prompt_file(name):
     return data
 
 
+def _substitute(template_text, context):
+    def replace(match):
+        key = match.group("braced") or match.group("named")
+        if key not in context:
+            raise KeyError(key)
+        return str(context[key])
+
+    return _PLACEHOLDER.sub(replace, template_text)
+
+
 def render_prompt(name, **context):
     """Return the rendered prompt and optional system prompt for one YAML file."""
     data = _load_prompt_file(name)
     try:
-        prompt = Template(data["prompt"]).substitute(**context)
-        system = Template(data.get("system", "")).substitute(**context)
+        prompt = _substitute(data["prompt"], context)
+        system = _substitute(data.get("system", ""), context)
     except KeyError as error:
         raise ValueError(f"Prompt '{name}' is missing context for {error}.") from error
     return prompt, system or None
