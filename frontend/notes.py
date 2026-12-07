@@ -199,8 +199,13 @@ def render_notes_preparation(backend):
     note_instruction = st.text_input("How should these notes be improved? (optional)", placeholder="For example: add a worked example, simplify the language, or focus on definitions.", key=instruction_key)
     if st.button("Regenerate notes" if topic["notes"] else "Generate notes", key=f"generate_{safe_key}"):
         try:
-            with st.spinner("Drafting notes..."):
-                st.session_state[draft_key] = backend.generate_topic_notes(subject, topic["relative_path"], note_instruction)
+            with st.container(border=True):
+                st.caption("Drafting notes...")
+                streamed = st.write_stream(
+                    backend.stream_topic_notes(subject, topic["relative_path"], note_instruction)
+                )
+            text = streamed if isinstance(streamed, str) else "".join(str(part) for part in streamed or [])
+            st.session_state[draft_key] = backend.finalize_generated_notes(text)
             st.rerun()
         except (ValueError, LLMError) as error:
             st.error(str(error))

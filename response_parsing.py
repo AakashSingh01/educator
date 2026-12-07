@@ -79,19 +79,19 @@ def _decode_json_candidate(candidate):
     )))
     for text in versions:
         try:
-            value = json.loads(text)
+            value = json.loads(text, strict=False)
         except json.JSONDecodeError:
             continue
         if isinstance(value, str) and value.strip().startswith(("{", "[")):
             try:
-                return json.loads(value)
+                return json.loads(value, strict=False)
             except json.JSONDecodeError:
                 pass
         return value
 
     # Prefer the repaired version when extracting JSON from surrounding prose;
     # otherwise a valid nested array could be mistaken for the intended root.
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(strict=False)
     for text in reversed(versions):
         for index, character in enumerate(text):
             if character not in "[{":
@@ -132,3 +132,47 @@ def parse_json_object(response):
     if not isinstance(value, dict):
         raise ValueError("The model response must be a JSON object.")
     return value
+
+
+def _escape_unescaped_quotes(text):
+    out = []
+    backslashes = 0
+    for character in text:
+        if character == '"' and backslashes % 2 == 0:
+            out.append("\\")
+        out.append(character)
+        backslashes = backslashes + 1 if character == "\\" else 0
+    return "".join(out)
+
+
+def extract_string_field(response, key):
+    """Recover one string field from a malformed single-field JSON object.
+
+    Models sometimes wrap long Markdown in {"key": "..."} with inconsistent
+    escaping: raw newlines mixed with \\n escapes, unescaped quotes (for
+    example a Python docstring in a code example) and raw LaTeX backslashes.
+    Take the text between the opening quote after the key and the final quote
+    before the closing brace, escape stray quotes and LaTeX backslashes, then
+    decode it as a JSON string. Returns None when the response is not shaped
+    like a single-field object for ``key``.
+    """
+
+    if not isinstance(response, str):
+        return None
+    candidates = [match.group(1) for match in _FENCED_BLOCK.finditer(response)]
+    candidates.append(response)
+    pattern = re.compile(
+        r'^\s*\{\s*"' + re.escape(key) + r'"\s*:\s*"(.*)"\s*\}\s*$',
+        flags=re.DOTALL,
+    )
+    for candidate in candidates:
+        match = pattern.match(candidate.strip().lstrip("\ufeff"))
+        if not match:
+            continue
+        inner = match.group(1)
+        quoted = '"' + _escape_unescaped_quotes(inner) + '"'
+        try:
+            return json.loads(_repair_json_string_backslashes(quoted), strict=False)
+        except json.JSONDecodeError:
+            return inner
+    return None

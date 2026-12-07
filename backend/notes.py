@@ -1,5 +1,6 @@
 """Persisted notes planning, editing, and subtopic management."""
 
+import re
 import json
 import shutil
 from pathlib import Path
@@ -10,7 +11,11 @@ from config.llm import (
     SUBTOPIC_SUGGESTIONS_MAX_OUTPUT_TOKENS,
 )
 from prompt_loader import render_prompt
-from response_parsing import parse_json_object
+from response_parsing import extract_string_field, parse_json_object
+
+
+# A response wrapped entirely in one ```markdown fence; inner code fences stay.
+_WHOLE_RESPONSE_FENCE = re.compile(r"^```(?:markdown|md)?[ \t]*\n(.*)\n```$", re.IGNORECASE | re.DOTALL)
 
 
 class NotesPreparationMixin:
@@ -170,29 +175,76 @@ class NotesPreparationMixin:
                 session[field] = [path for path in session[field] if path != relative and not path.startswith(relative + "/")]
             self._save_notes_progress(subject, session)
 
-    def generate_topic_notes(self, subject, relative_topic, instruction=""):
+    @staticmethod
+    def _notes_from_response(response):
+        """Return Markdown notes from a plain-text (or legacy JSON) response."""
+
+        if not isinstance(response, str):
+            return ""
+        text = response.strip().lstrip("\ufeff")
+        if text.startswith("{"):
+            # Older prompt style: {"notes": "..."}; models often escape it badly.
+            try:
+                notes = parse_json_object(text).get("notes")
+            except ValueError:
+                notes = None
+            if not isinstance(notes, str) or not notes.strip():
+                notes = extract_string_field(text, "notes")
+            if isinstance(notes, str):
+                return notes.strip()
+        fenced = _WHOLE_RESPONSE_FENCE.match(text)
+        if fenced:
+            text = fenced.group(1)
+        return text.strip()
+
+    def _notes_prompt(self, subject, relative_topic, instruction):
         topic = self.get_current_notes_topic(subject)
         if not topic or topic["relative_path"] != relative_topic:
             raise ValueError("This topic is no longer the current notes task.")
-        prompt, system_prompt = render_prompt(
+        return render_prompt(
             "notes_topic",
             subject=subject,
             topic_label=topic["label"],
             instruction=instruction.strip() if isinstance(instruction, str) and instruction.strip() else "None",
         )
+
+    def generate_topic_notes(self, subject, relative_topic, instruction=""):
+        prompt, system_prompt = self._notes_prompt(subject, relative_topic, instruction)
         response = self.llm.chat(
             prompt,
             system_prompt=system_prompt,
             max_output_tokens=NOTES_MAX_OUTPUT_TOKENS,
             use_grounding=False,
+            json_mode=False,
         )
-        try:
-            notes = parse_json_object(response).get("notes")
-        except ValueError as error:
-            raise ValueError("The model did not return valid notes. Please try again.") from error
-        if not isinstance(notes, str) or not notes.strip():
+        return self.finalize_generated_notes(response)
+
+    def stream_topic_notes(self, subject, relative_topic, instruction=""):
+        """Yield notes text as the model writes it; pass the joined text to
+        finalize_generated_notes afterwards."""
+
+        prompt, system_prompt = self._notes_prompt(subject, relative_topic, instruction)
+        streamer = getattr(self.llm, "stream_chat", None)
+        if streamer is None:
+            yield self.llm.chat(
+                prompt,
+                system_prompt=system_prompt,
+                max_output_tokens=NOTES_MAX_OUTPUT_TOKENS,
+                use_grounding=False,
+                json_mode=False,
+            )
+            return
+        yield from streamer(
+            prompt,
+            system_prompt=system_prompt,
+            max_output_tokens=NOTES_MAX_OUTPUT_TOKENS,
+        )
+
+    def finalize_generated_notes(self, response):
+        notes = self._notes_from_response(response)
+        if not notes:
             raise ValueError("The model returned empty notes. Please try again.")
-        return notes.strip()
+        return notes
 
     def save_topic_notes(self, subject, relative_topic, notes):
         if not isinstance(notes, str) or not notes.strip():
