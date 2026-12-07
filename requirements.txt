@@ -1,3 +1,12 @@
 streamlit==1.60.0
 streamlit-autorefresh==1.0.1
 google-genai>=2.14.0,<3.0.0
+# PDF export of notes (also needs: brew install pango graphviz)
+weasyprint>=70.0
+markdown-it-py>=4.0
+mdit-py-plugins>=0.7
+matplotlib>=3.10
+pygments>=2.19
+# Local search: free Hugging Face embedding model + SQLite vector/keyword index
+fastembed>=0.7
+sqlite-vec>=0.1.6

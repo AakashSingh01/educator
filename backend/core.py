@@ -9,12 +9,16 @@ from llm import LLMClient, create_llm_client
 from .learning import LearningSessionMixin
 from .mock_test import MockTestMixin
 from .notes import NotesPreparationMixin
+from .pdf_export import NotesPdfMixin
 from .question_bank import QuestionBankMixin
 from .reader import ReaderMixin
+from .search import SearchIndexMixin
 
 
 class LearningBackend(
     ReaderMixin,
+    NotesPdfMixin,
+    SearchIndexMixin,
     NotesPreparationMixin,
     QuestionBankMixin,
     LearningSessionMixin,

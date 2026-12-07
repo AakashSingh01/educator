@@ -44,6 +44,7 @@ class ReaderMixin:
             "relative_topic": relative_topic,
             "label": subject if not relative_topic else f"{subject} / {relative_topic}",
             "notes": notes,
+            "folder": str(folder),
             "children": children,
             "objective": item_groups["mcq"],
             "subjective": item_groups["subjective"],
